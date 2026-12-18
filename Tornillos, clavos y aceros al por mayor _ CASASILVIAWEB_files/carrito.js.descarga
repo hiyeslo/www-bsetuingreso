@@ -1,0 +1,1116 @@
+/* ==========================================================================
+   CASASILVIAWEB · carrito.js
+   - Carrito mayorista persistido en localStorage (sobrevive entre visitas)
+   - Badge en el header + drawer lateral en todas las páginas
+   - Catálogo tipo vidriera en pedido.html: "Los más pedidos", secciones por
+     línea con imagen, tarjetas con variantes de presentación (1L/4L/10L/20L)
+   - Checkout: mensaje de WhatsApp formateado + redirección a gracias-pedido
+     (conversión "purchase" para GA4 / Google Ads)
+   - Presupuesto en PDF con la marca (jsPDF, se carga recién al tocar el botón)
+   ========================================================================== */
+(function () {
+  "use strict";
+
+  var CFG = window.CSW_CONFIG || {};
+  var CART_KEY = "csw_carrito_v1";
+  var ORDER_KEY = "csw_last_order";
+  var CLIENTE_KEY = "csw_cliente";
+  var WA_NUMBER = CFG.whatsappNumber || "541166034047";
+  var WA_DISPLAY = "+54 11 6603-4047";
+  var MINIMO = 300000;
+  // Escala de descuentos (CSW_CONFIG.descuentos). Vacía = se confirman por WhatsApp.
+  var DESC = (Array.isArray(CFG.descuentos) ? CFG.descuentos : [])
+    .filter(function (d) { return d && d.desde > 0 && d.pct > 0 && d.pct < 100; })
+    .sort(function (a, b) { return a.desde - b.desde; });
+  var PAGE_SIZE = 48;   // resultados de búsqueda por tanda
+  var PREVIEW_N = 6;    // tarjetas visibles por línea antes de "ver todos"
+
+  /* ------------------------------------------------------------------ utils */
+  function $(id) { return document.getElementById(id); }
+  function dl(obj) { (window.dataLayer = window.dataLayer || []).push(obj); }
+
+  // GA4: sin GTM los push de objetos al dataLayer no llegan; hay que usar gtag()
+  var USE_GTM = !!CFG.gtmId;
+  function track(name, params) {
+    if (USE_GTM) dl(Object.assign({ event: name }, params || {}));
+    else if (window.gtag) window.gtag("event", name, params || {});
+  }
+  function gaItems(lines) {
+    return lines.map(function (i) {
+      return { item_id: i.cod, item_name: i.desc + (i.pres ? " " + i.pres : ""), price: i.precio, quantity: i.qty };
+    });
+  }
+
+  function fmt(n) {
+    return "$" + Number(n).toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function fmt0(n) {
+    return "$" + Number(n).toLocaleString("es-AR", { maximumFractionDigits: 0 });
+  }
+  function normalize(s) {
+    return s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  }
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function slugify(s) {
+    return normalize(s).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  }
+
+  /* ------------------------------------------------------------------ estado del carrito */
+  // items: [{id, cod, desc, pack, pres, precio, qty}]
+  function loadCart() {
+    try {
+      var raw = localStorage.getItem(CART_KEY);
+      if (!raw) return [];
+      var data = JSON.parse(raw);
+      return Array.isArray(data.items) ? data.items : [];
+    } catch (_) { return []; }
+  }
+  function saveCart() {
+    try { localStorage.setItem(CART_KEY, JSON.stringify({ items: cart, ts: Date.now() })); } catch (_) {}
+  }
+
+  var cart = loadCart();
+
+  function cartCount() { return cart.reduce(function (a, i) { return a + i.qty; }, 0); }
+  function cartTotal() { return cart.reduce(function (a, i) { return a + (i.precio || 0) * i.qty; }, 0); }
+  function findLine(id) {
+    for (var i = 0; i < cart.length; i++) if (cart[i].id === id) return cart[i];
+    return null;
+  }
+
+  function addToCart(prod, qty) {
+    var line = findLine(prod.id);
+    if (line) { line.qty += qty; }
+    else {
+      cart.push({ id: prod.id, cod: prod.cod, desc: prod.desc, pack: prod.pack, pres: prod.pres, precio: prod.precio, qty: qty });
+    }
+    saveCart(); renderCart();
+    track("add_to_cart", { currency: "ARS", value: (prod.precio || 0) * qty, items: gaItems([{ cod: prod.cod, desc: prod.desc, pres: prod.pres, precio: prod.precio, qty: qty }]) });
+  }
+
+  function setQty(id, qty) {
+    var line = findLine(id);
+    if (!line) return;
+    if (qty <= 0) { cart = cart.filter(function (i) { return i.id !== id; }); }
+    else { line.qty = qty; }
+    saveCart(); renderCart();
+  }
+
+  function emptyCart() { cart = []; saveCart(); renderCart(); }
+
+  /* ------------------------------------------------------------------ precios vigentes */
+  // El carrito guarda el precio del momento en que se agregó el producto. Cuando sale
+  // una lista nueva, un carrito armado antes seguiría mostrando (y mandando por
+  // WhatsApp y en el PDF) el precio viejo: por eso se re-sincroniza con el catálogo.
+  var catalogoPromise = null;
+  function cargarCatalogo() {
+    if (!catalogoPromise) {
+      catalogoPromise = fetch("/assets/data/productos.json", { cache: "no-cache" })
+        .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); });
+      catalogoPromise.catch(function () { catalogoPromise = null; });  // reintentar después
+    }
+    return catalogoPromise;
+  }
+  function syncCart(items) {
+    var byId = {};
+    items.forEach(function (p) { byId[p.id] = p; });
+    var cambiados = 0, quitados = [];
+    cart = cart.filter(function (l) {
+      var p = byId[l.id];
+      if (!p || p.precio == null) { quitados.push(l.desc); return false; }
+      if (p.precio !== l.precio || p.desc !== l.desc || p.pack !== l.pack || p.pres !== l.pres) {
+        cambiados++;
+        l.cod = p.cod; l.desc = p.desc; l.pack = p.pack; l.pres = p.pres; l.precio = p.precio;
+      }
+      return true;
+    });
+    if (!cambiados && !quitados.length) return;
+    saveCart(); renderCart();
+    var aviso = $("cart-aviso");
+    if (!aviso) return;
+    var txt = cambiados ? "Actualizamos tu pedido a la lista de precios vigente." : "";
+    if (quitados.length) {
+      txt += (txt ? " " : "") + (quitados.length === 1 ? "Quitamos 1 producto que ya no figura" :
+        "Quitamos " + quitados.length + " productos que ya no figuran") + " en la lista: " + quitados.join(", ") + ".";
+    }
+    aviso.textContent = txt;
+    aviso.hidden = false;
+  }
+
+  /* ------------------------------------------------------------------ descuentos y cliente */
+  function descuentoPara(total) {
+    var d = null;
+    DESC.forEach(function (x) { if (total >= x.desde) d = x; });
+    return d;
+  }
+  function proximoDescuento(total) {
+    for (var i = 0; i < DESC.length; i++) if (total < DESC[i].desde) return DESC[i];
+    return null;
+  }
+  function escalaTexto() {
+    return DESC.map(function (d) { return d.pct + "% desde " + fmt0(d.desde); }).join(" · ");
+  }
+  function loadCliente() {
+    try { return (localStorage.getItem(CLIENTE_KEY) || "").slice(0, 80); } catch (_) { return ""; }
+  }
+  function saveCliente(v) {
+    try { localStorage.setItem(CLIENTE_KEY, v); } catch (_) {}
+  }
+
+  /* ------------------------------------------------------------------ WhatsApp */
+  function buildMessage() {
+    var cliente = loadCliente().trim();
+    var lines = ["Hola CASASILVIAWEB! Quiero hacer este pedido:"];
+    if (cliente) lines.push("Cliente: " + cliente);
+    lines.push("");
+    cart.forEach(function (i, idx) {
+      var pres = [i.pack, i.pres].filter(Boolean).join(" ");
+      lines.push((idx + 1) + ") " + i.qty + " x " + i.desc + (pres ? " (" + pres + ")" : ""));
+      lines.push("    Cod. " + i.cod + " - " + fmt(i.precio || 0) + " c/u = *" + fmt((i.precio || 0) * i.qty) + "*");
+    });
+    lines.push("");
+    var t = cartTotal(), d = descuentoPara(t);
+    lines.push("*TOTAL: " + fmt(t) + "* (" + cartCount() + (cartCount() === 1 ? " bulto" : " bultos") + ")");
+    if (d) lines.push("Con descuento por volumen " + d.pct + "%: *" + fmt(t * (1 - d.pct / 100)) + "*");
+    lines.push("");
+    lines.push("Enviado desde casasilviaweb.com.ar");
+    return lines.join("\n");
+  }
+  function waLink(msg) {
+    return "https://wa.me/" + WA_NUMBER + "?text=" + encodeURIComponent(msg);
+  }
+  function updateSendLink() {
+    var send = $("cart-send");
+    if (send) send.href = waLink(buildMessage());
+  }
+
+  /* ------------------------------------------------------------------ drawer */
+  var layer = $("cart-layer");
+
+  function openCart() {
+    if (!layer) return;
+    layer.hidden = false;
+    requestAnimationFrame(function () { layer.classList.add("is-open"); });
+    document.documentElement.classList.add("cart-lock");
+    track("view_cart", { currency: "ARS", value: cartTotal(), items: gaItems(cart) });
+  }
+  function closeCart() {
+    if (!layer) return;
+    layer.classList.remove("is-open");
+    document.documentElement.classList.remove("cart-lock");
+    setTimeout(function () { layer.hidden = true; }, 280);
+  }
+
+  function renderCart() {
+    var badge = $("cart-badge"), items = $("cart-items"), empty = $("cart-empty"),
+        foot = $("cart-foot"), total = $("cart-total"), label = $("cart-count-label"),
+        minimo = $("cart-minimo"), falta = $("cart-minimo-falta");
+    var n = cartCount(), t = cartTotal();
+
+    if (badge) {
+      badge.hidden = n === 0;
+      badge.textContent = n > 99 ? "99+" : String(n);
+    }
+    if (label) label.textContent = n === 0 ? "Sin productos" : (n + (n === 1 ? " bulto" : " bultos") + " · " + cart.length + (cart.length === 1 ? " producto" : " productos"));
+    if (empty) empty.hidden = cart.length > 0;
+    if (foot) foot.hidden = cart.length === 0;
+
+    if (items) {
+      items.innerHTML = cart.map(function (i) {
+        var pres = [i.pack, i.pres].filter(Boolean).join(" · ");
+        return '<li class="cart-item" data-id="' + esc(i.id) + '">' +
+          '<div class="cart-item__info">' +
+            '<b>' + esc(i.desc) + '</b>' +
+            '<span class="cart-item__meta">' + (pres ? esc(pres) + " · " : "") + 'Cód. ' + esc(i.cod) + '</span>' +
+            '<span class="cart-item__price">' + fmt(i.precio || 0) + ' c/u</span>' +
+          '</div>' +
+          '<div class="cart-item__side">' +
+            '<div class="qty"><button type="button" class="qty__btn" data-cart-menos aria-label="Restar uno"><svg class="line" aria-hidden="true"><use href="#i-minus"></use></svg></button>' +
+            '<input class="qty__num" type="number" min="0" inputmode="numeric" value="' + i.qty + '" data-cart-qty aria-label="Cantidad">' +
+            '<button type="button" class="qty__btn" data-cart-mas aria-label="Sumar uno"><svg class="line" aria-hidden="true"><use href="#i-plus"></use></svg></button></div>' +
+            '<b class="cart-item__sub">' + fmt((i.precio || 0) * i.qty) + '</b>' +
+            '<button type="button" class="cart-item__del" data-cart-del aria-label="Quitar del pedido"><svg class="line" aria-hidden="true"><use href="#i-trash"></use></svg></button>' +
+          '</div></li>';
+      }).join("");
+    }
+    if (total) total.textContent = fmt(t);
+    if (minimo) {
+      var debajo = cart.length > 0 && t < MINIMO;
+      minimo.hidden = !debajo;
+      if (debajo && falta) falta.textContent = fmt0(MINIMO - t);
+    }
+    // Descuento por volumen (solo si hay escala configurada)
+    var descEl = $("cart-desc");
+    if (descEl) {
+      var d = descuentoPara(t), prox = proximoDescuento(t);
+      descEl.hidden = !DESC.length || !cart.length;
+      if (d) {
+        $("cart-desc-label").textContent = "Con descuento por volumen (" + d.pct + "%)";
+        $("cart-desc-total").textContent = fmt(t * (1 - d.pct / 100));
+      } else if (prox) {
+        $("cart-desc-label").textContent = "Sumá " + fmt0(prox.desde - t) + " y tenés " + prox.pct + "% de descuento";
+        $("cart-desc-total").textContent = "";
+      }
+      var disc = $("cart-disclaimer");
+      if (disc && DESC.length) disc.textContent = "Precios de lista sujetos a confirmación. Descuentos por volumen: " + escalaTexto() + ".";
+    }
+    updateSendLink();
+    renderStickyBar();
+    syncCatalogButtons();
+  }
+
+  // eventos del drawer
+  if (layer) {
+    var openBtn = $("cart-open"), closeBtn = $("cart-close"), backdrop = $("cart-backdrop");
+    if (openBtn) openBtn.addEventListener("click", openCart);
+    if (closeBtn) closeBtn.addEventListener("click", closeCart);
+    if (backdrop) backdrop.addEventListener("click", closeCart);
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !layer.hidden) closeCart(); });
+
+    layer.addEventListener("click", function (e) {
+      var li = e.target.closest(".cart-item");
+      if (!li) return;
+      var id = li.getAttribute("data-id"), line = findLine(id);
+      if (!line) return;
+      if (e.target.closest("[data-cart-mas]")) setQty(id, line.qty + 1);
+      else if (e.target.closest("[data-cart-menos]")) setQty(id, line.qty - 1);
+      else if (e.target.closest("[data-cart-del]")) setQty(id, 0);
+    });
+    layer.addEventListener("change", function (e) {
+      if (!e.target.matches("[data-cart-qty]")) return;
+      var li = e.target.closest(".cart-item");
+      var q = parseInt(e.target.value, 10);
+      setQty(li.getAttribute("data-id"), isNaN(q) ? 1 : q);
+    });
+
+    // Nombre / comercio para el presupuesto y el mensaje (queda guardado)
+    var clienteInput = $("cart-cliente");
+    if (clienteInput) {
+      clienteInput.value = loadCliente();
+      clienteInput.addEventListener("input", function () {
+        saveCliente(clienteInput.value.slice(0, 80));
+        updateSendLink();
+      });
+    }
+
+    // Checkout: guarda el pedido, abre WhatsApp (target=_blank) y lleva esta
+    // pestaña a la página de gracias (ahí se marca la conversión "purchase").
+    var sendBtn = $("cart-send");
+    if (sendBtn) sendBtn.addEventListener("click", function () {
+      var order = { items: cart.slice(), total: cartTotal(), count: cartCount(), ts: Date.now(),
+                    msg: buildMessage(), cliente: loadCliente().trim() };
+      try { localStorage.setItem(ORDER_KEY, JSON.stringify(order)); } catch (_) {}
+      track("begin_checkout", { currency: "ARS", value: order.total, items: gaItems(cart) });
+      setTimeout(function () { location.href = "/gracias-pedido"; }, 900);
+    });
+
+    var pdfBtn = $("cart-pdf");
+    if (pdfBtn) pdfBtn.addEventListener("click", function () {
+      descargarPresupuesto(pdfBtn, cart.slice(), loadCliente().trim(), "carrito");
+    });
+  }
+
+  /* ------------------------------------------------------------------ catálogo (pedido.html) */
+  var listEl = $("prod-list");
+
+  var CAT_NAMES = {
+    "tornillos-autoperforantes": "Tornillos",
+    "clavos-y-alambres": "Clavos y Alambres",
+    "tirafondos-y-fijaciones": "Tirafondos y Fijaciones",
+    "hierros-y-mallas": "Hierros",
+    "soldadura": "Soldadura",
+    "pinturas-y-quimicos": "Pinturas y Químicos"
+  };
+  // Pictogramas por línea (símbolos p-* del sprite). Nada de fotos genéricas:
+  // cada línea muestra un ícono representativo del producto real.
+  var CAT_ICON = {
+    "tornillos-autoperforantes": "p-screw-hex",
+    "clavos-y-alambres": "p-nail",
+    "tirafondos-y-fijaciones": "p-lag",
+    "hierros-y-mallas": "p-rebar",
+    "soldadura": "p-weld",
+    "pinturas-y-quimicos": "p-paint"
+  };
+  var GRUPO_ICON = {
+    "Hexagonal punta ranurada/aguja": "p-screw-hex",
+    "Hexagonal punta mecha": "p-screw-hex",
+    "FIX": "p-screw",
+    "Deck T25": "p-screw",
+    "Hormigón T30": "p-screw",
+    "Drywall madera": "p-screw-drywall",
+    "Drywall metal punta aguja": "p-screw-drywall",
+    "Drywall metal punta mecha": "p-screw-drywall",
+    "Tanque aguja": "p-screw-pan",
+    "Tanque mecha": "p-screw-pan",
+    "Tanque p/tuerca": "p-screw-pan",
+    "Parker aguja": "p-screw-pan",
+    "Parker mecha": "p-screw-pan",
+    "Pan framing": "p-screw-pan",
+    "Ensamblador": "p-screw",
+    "Tipo KREG (oculto)": "p-screw",
+    "Punta mecha con alas": "p-screw",
+    "Tirafondos": "p-lag",
+    "Tuercas hexagonales": "p-nut",
+    "Arandelas planas": "p-washer",
+    "Arandelas chapista": "p-washer",
+    "Tarugos comunes sin tope": "p-plug",
+    "Tarugos comunes con tope": "p-plug",
+    "Tarugos universales sin tope": "p-plug",
+    "Tarugos universales con tope": "p-plug",
+    "Tarugos FX (hueco)": "p-plug",
+    "Tarugos yeso/durlock": "p-plug",
+    "Tarugos mariposa": "p-plug",
+    "Grampas Omega": "p-clamp",
+    "Grampas": "p-staple",
+    "Ganchos J": "p-hook",
+    "Torniquetes": "p-turnbuckle",
+    "Alambre galvanizado": "p-wire",
+    "Alambre negro recocido": "p-wire",
+    "Alambre para soldar (MIG)": "p-weld",
+    "Alambre de púas": "p-barbed",
+    "Concertina": "p-barbed",
+    "Alambre tejido": "p-mesh",
+    "Hierro dulce": "p-rebar",
+    "Electrodos": "p-weld",
+    "Látex Símbolo-Tex": "p-paint",
+    "Sintéticos 3 en 1": "p-can",
+    "Polvos y morteros": "p-bag",
+    "Pinturas al agua y cal": "p-paint",
+    "Polvos para colorear": "p-pigment",
+    "Combustibles y diluyentes": "p-jerrican",
+    "Asfaltos": "p-paint",
+    "Químicos Símbolo-Tex": "p-flask",
+    "Vendas y mantas sintéticas": "p-roll",
+    "Accesorios y varios": "p-tape",
+    "Cibel / Casablanca / Tintas": "p-can",
+    "Rodillos y pinceles El Galgo": "p-roller",
+    "Cetol / Brik-Col (nuevos ingresos)": "p-can"
+  };
+  function grupoIcon(grupo, cat) {
+    return GRUPO_ICON[grupo] || CAT_ICON[cat] || "p-screw";
+  }
+  function iconSvg(grupo, cat) {
+    return '<svg class="line" aria-hidden="true"><use href="#' + grupoIcon(grupo, cat) + '"></use></svg>';
+  }
+
+  // Los más pedidos (por id; el orden es el de la vidriera)
+  var DESTACADOS = ["CLA04", "ALA06", "PIN007", "N001066", "PIN019", "i001074", "N001035", "i001489"];
+
+  var ITEMS = [];      // productos crudos del JSON
+  var CARDS = [];      // tarjetas: variantes agrupadas por (cat, grupo, desc)
+  var CARD_BY_VID = {}; // id de variante -> tarjeta
+  var GRUPOS = [];     // [{grupo, cat, cards:[...]}] en orden de lista
+  var expanded = {};   // grupo -> true (ver todos)
+  var state = { q: "", cat: "", grupo: "" };
+  var shownFlat = 0, flatCards = [];
+
+  function buildCards() {
+    var byKey = {}, order = [];
+    ITEMS.forEach(function (p) {
+      var key = p.cat + "|" + p.grupo + "|" + p.desc;
+      if (!byKey[key]) {
+        byKey[key] = { key: key, desc: p.desc, grupo: p.grupo, cat: p.cat, variants: [] };
+        order.push(byKey[key]);
+      }
+      byKey[key].variants.push(p);
+    });
+    CARDS = order;
+    CARDS.forEach(function (c) {
+      c.variants.forEach(function (v) { CARD_BY_VID[v.id] = c; });
+    });
+    var gid = {};
+    GRUPOS = [];
+    CARDS.forEach(function (c) {
+      var k = c.cat + "|" + c.grupo;
+      if (!gid[k]) { gid[k] = { grupo: c.grupo, cat: c.cat, cards: [] }; GRUPOS.push(gid[k]); }
+      gid[k].cards.push(c);
+    });
+  }
+
+  function cardMatches(c) {
+    if (state.cat && c.cat !== state.cat) return false;
+    if (state.grupo && c.grupo !== state.grupo) return false;
+    var q = normalize(state.q).split(/\s+/).filter(Boolean);
+    if (!q.length) return true;
+    var hay = normalize(c.desc + " " + c.grupo + " " + c.variants.map(function (v) { return v.cod + " " + v.pres + " " + v.pack; }).join(" "));
+    return q.every(function (t) { return hay.indexOf(t) !== -1; });
+  }
+
+  /* ---------------- tarjeta de producto (con variantes de presentación) */
+  function pillLabels(variants) {
+    // etiqueta que distinga cada variante: presentación, si no alcanza el
+    // pack (caja x5000 vs x5500), y como último recurso el código
+    function dup(l) {
+      var seen = {};
+      for (var i = 0; i < l.length; i++) { if (seen[l[i]]) return true; seen[l[i]] = 1; }
+      return false;
+    }
+    var l = variants.map(function (v) { return v.pres || v.pack || v.cod; });
+    if (dup(l)) l = variants.map(function (v) { return v.pack || v.pres || v.cod; });
+    if (dup(l)) l = variants.map(function (v) { return [v.pack, v.pres].filter(Boolean).join(" ") || v.cod; });
+    if (dup(l)) l = variants.map(function (v) { return v.cod; });
+    return l;
+  }
+
+  // Marcas conocidas dentro de las descripciones -> chip destacado
+  var BRANDS = [
+    ["LOMA NEGRA", "Loma Negra"], ["SIMBOLO-TEX", "Símbolo-Tex"], ["SÍMBOLO-TEX", "Símbolo-Tex"],
+    ["SIMBOLOTEX", "Símbolo-Tex"], ["CIBEL", "Cibel"], ["CASABLANCA", "Casablanca"],
+    ["SINTEPLAST", "Sinteplast"], ["EL GALGO", "El Galgo"], ["CETOL", "Cetol"],
+    ["BRIK-COL", "Brik-Col"], ["TRI-MAS", "Tri-Mas"], ["TRIMAS", "Tri-Mas"],
+    ["PENETRIT", "Penetrit"], ["STA ELENA", "Sta. Elena"], ["MAGIPLAST", "Magiplast"],
+    ["GERDAU", "Gerdau"], ["KRG", "Tipo KREG"], ["KREG", "Tipo KREG"]
+  ];
+  function brandOf(desc, grupo) {
+    var hay = (desc + " " + grupo).toUpperCase();
+    for (var i = 0; i < BRANDS.length; i++) if (hay.indexOf(BRANDS[i][0]) !== -1) return BRANDS[i][1];
+    return null;
+  }
+  function packLabel(pack) { return pack ? pack + " u." : ""; }
+
+  function cardHTML(c, opts) {
+    opts = opts || {};
+    var sel = 0;
+    if (opts.preferId) c.variants.forEach(function (v, i) { if (v.id === opts.preferId) sel = i; });
+    var v0 = c.variants[sel];
+    var multi = c.variants.length > 1;
+    var pills = "", labels = null;
+    if (multi) {
+      labels = pillLabels(c.variants);
+      pills = '<div class="prod__pills" role="group" aria-label="Presentaciones">' + c.variants.map(function (v, i) {
+        return '<button type="button" class="pill' + (i === sel ? " is-active" : "") + '" data-vid="' + esc(v.id) + '">' + esc(labels[i]) + '</button>';
+      }).join("") + '</div>';
+    }
+
+    // Chips visuales: marca + cantidad por bulto (x2000 u.) + presentación (Granel)
+    var pillsUsePres = multi && labels[sel] === (v0.pres || "");
+    var tags = [];
+    var brand = brandOf(c.desc, c.grupo);
+    if (brand) tags.push('<span class="tagchip tagchip--brand">' + esc(brand) + '</span>');
+    tags.push('<span class="tagchip tagchip--pack" data-chip-pack' + (v0.pack ? "" : " hidden") + '>' + esc(packLabel(v0.pack)) + '</span>');
+    tags.push('<span class="tagchip tagchip--pres" data-chip-pres' + (v0.pres && !pillsUsePres ? "" : " hidden") + '>' + esc(v0.pres || "") + '</span>');
+    var tagsHtml = '<div class="prod__tags">' + tags.join("") + '</div>';
+
+    var meta = [];
+    meta.push('Cód. <span class="prod__cod">' + esc(v0.cod) + '</span>');
+    if (v0.sinStock) meta.push('<span class="prod__stock">Sin stock — consultá</span>');
+
+    var precio = v0.precio == null
+      ? '<a class="prod__consultar" href="' + waLink("Hola CASASILVIAWEB! Quiero consultar el precio de: " + c.desc + " (Cód. " + v0.cod + ")") + '" target="_blank" rel="noopener" data-wa="pedido-consulta" data-wa-label="Consulta precio ' + esc(v0.cod) + '">Consultar precio</a>'
+      : '<b class="prod__precio">' + fmt(v0.precio) + '</b>';
+    var controls = v0.precio == null ? "" :
+      '<div class="prod__acciones">' +
+        '<div class="qty"><button type="button" class="qty__btn" data-menos aria-label="Restar uno"><svg class="line" aria-hidden="true"><use href="#i-minus"></use></svg></button>' +
+        '<input class="qty__num" type="number" min="1" inputmode="numeric" value="1" aria-label="Cantidad">' +
+        '<button type="button" class="qty__btn" data-mas aria-label="Sumar uno"><svg class="line" aria-hidden="true"><use href="#i-plus"></use></svg></button></div>' +
+        '<button type="button" class="btn btn--add" data-agregar><svg class="line" aria-hidden="true"><use href="#i-cart"></use></svg><span>Agregar</span></button>' +
+      '</div>';
+
+    var img = opts.img ? '<div class="prod__hero">' + iconSvg(c.grupo, c.cat) +
+      '<span class="prod__badge"><svg class="fill" aria-hidden="true"><use href="#i-star"></use></svg> Más pedido</span></div>' : "";
+
+    return '<article class="prod' + (opts.img ? " prod--star" : "") + (v0.sinStock ? " prod--sinstock" : "") + '" data-key="' + esc(c.key) + '" data-sel="' + esc(v0.id) + '">' +
+      img +
+      '<div class="prod__main">' +
+        '<h3 class="prod__nombre">' + esc(c.desc) + '</h3>' +
+        tagsHtml +
+        '<div class="prod__meta">' + meta.map(function (m) { return "<span>" + m + "</span>"; }).join("") + '</div>' +
+        pills +
+        '<span class="prod__encart" hidden><svg class="line" aria-hidden="true"><use href="#i-check"></use></svg> <b>0</b> en tu pedido</span>' +
+      '</div>' +
+      '<div class="prod__buy">' + precio + controls + '</div>' +
+    '</article>';
+  }
+
+  function findCardByKey(key) {
+    for (var i = 0; i < CARDS.length; i++) if (CARDS[i].key === key) return CARDS[i];
+    return null;
+  }
+  function findItem(id) {
+    for (var i = 0; i < ITEMS.length; i++) if (ITEMS[i].id === id) return ITEMS[i];
+    return null;
+  }
+
+  /* ---------------- render principal */
+  function renderCatalog() {
+    var res = $("pedido-result");
+    var moreBtn = $("pedido-mas");
+    var destacadosWrap = $("destacados-wrap");
+    var matched = CARDS.filter(cardMatches);
+    var searching = !!(state.q || state.grupo);
+
+    if (destacadosWrap) destacadosWrap.hidden = searching;
+
+    if (searching) {
+      flatCards = matched;
+      shownFlat = 0;
+      listEl.innerHTML = "";
+      if (res) res.textContent = matched.length + (matched.length === 1 ? " producto encontrado" : " productos encontrados");
+      renderFlatMore();
+      if (!matched.length) {
+        listEl.innerHTML = '<div class="prod-vacio"><p><b>No encontramos productos con esa búsqueda.</b></p>' +
+          '<p>Probá con menos palabras (ej: "fix 4.5", "latex 20" o "tirafondo 1/4") o <a href="' + waLink("Hola CASASILVIAWEB! Estoy buscando: " + state.q) + '" target="_blank" rel="noopener" data-wa="pedido-sin-resultado" data-wa-label="Búsqueda sin resultado">consultanos por WhatsApp</a>.</p></div>';
+        if (moreBtn) moreBtn.hidden = true;
+      }
+    } else {
+      if (res) res.textContent = "";
+      if (moreBtn) moreBtn.hidden = true;
+      renderDestacados();
+      renderGrouped(matched);
+    }
+    syncCatalogButtons();
+  }
+
+  function renderFlatMore() {
+    var next = flatCards.slice(shownFlat, shownFlat + PAGE_SIZE);
+    if (shownFlat === 0) listEl.innerHTML = '<div class="prod-grid"></div>';
+    listEl.querySelector(".prod-grid").insertAdjacentHTML("beforeend", next.map(function (c) { return cardHTML(c); }).join(""));
+    shownFlat += next.length;
+    var more = $("pedido-mas");
+    if (more) {
+      more.hidden = shownFlat >= flatCards.length;
+      more.textContent = "Mostrar más productos (" + (flatCards.length - shownFlat) + " restantes)";
+    }
+    syncCatalogButtons();
+  }
+
+  function renderDestacados() {
+    var row = $("destacados");
+    if (!row) return;
+    var html = DESTACADOS.map(function (id) {
+      var c = CARD_BY_VID[id];
+      if (!c) return "";
+      if (state.cat && c.cat !== state.cat) return "";
+      return cardHTML(c, { img: true, preferId: id });
+    }).join("");
+    row.innerHTML = html;
+    var wrap = $("destacados-wrap");
+    if (wrap) wrap.hidden = !html;
+  }
+
+  function renderGrouped(matchedCards) {
+    var matchedKeys = {};
+    matchedCards.forEach(function (c) { matchedKeys[c.key] = true; });
+    var html = "", lastCat = null;
+    GRUPOS.forEach(function (g) {
+      var cards = g.cards.filter(function (c) { return matchedKeys[c.key]; });
+      if (!cards.length) return;
+      if (g.cat !== lastCat) {
+        lastCat = g.cat;
+        html += '<div class="cat-divider"><h2>' + esc(CAT_NAMES[g.cat] || g.cat) + '</h2><span></span></div>';
+      }
+      var isOpen = !!expanded[g.grupo];
+      var visible = isOpen ? cards : cards.slice(0, PREVIEW_N);
+      var totalSkus = cards.reduce(function (a, c) { return a + c.variants.length; }, 0);
+      html += '<section class="grupo" data-grupo="' + esc(g.grupo) + '">' +
+        '<header class="grupo__head">' +
+          '<span class="grupo__ic">' + iconSvg(g.grupo, g.cat) + '</span>' +
+          '<div><h3>' + esc(g.grupo) + '</h3><span>' + totalSkus + (totalSkus === 1 ? " producto" : " productos") + ' · ' + esc(CAT_NAMES[g.cat] || "") + '</span></div>' +
+        '</header>' +
+        '<div class="prod-grid">' + visible.map(function (c) { return cardHTML(c); }).join("") + '</div>' +
+        (cards.length > PREVIEW_N
+          ? '<button type="button" class="grupo__mas" data-grupo-mas>' + (isOpen ? "Ver menos" : "Ver los " + cards.length + " productos de esta línea") + "</button>"
+          : "") +
+      '</section>';
+    });
+    listEl.innerHTML = html;
+    syncCatalogButtons();
+  }
+
+  /* ---------------- sincronización de estado en las tarjetas */
+  function renderStickyBar() {
+    var bar = $("pedido-sticky");
+    if (!bar) return;
+    var n = cartCount();
+    bar.hidden = n === 0;
+    if (n > 0) {
+      $("pedido-sticky-n").textContent = n + (n === 1 ? " bulto" : " bultos");
+      $("pedido-sticky-total").textContent = fmt(cartTotal());
+    }
+  }
+
+  function syncCatalogButtons() {
+    if (!listEl) return;
+    document.querySelectorAll(".prod[data-key]").forEach(function (card) {
+      var c = findCardByKey(card.getAttribute("data-key"));
+      if (!c) return;
+      var total = c.variants.reduce(function (a, v) { var l = findLine(v.id); return a + (l ? l.qty : 0); }, 0);
+      var flag = card.querySelector(".prod__encart");
+      if (flag) {
+        flag.hidden = total === 0;
+        if (total) flag.querySelector("b").textContent = String(total);
+      }
+    });
+  }
+
+  /* ---------------- filtros */
+  function buildFilters() {
+    var chips = $("pedido-chips");
+    var cats = [];
+    ITEMS.forEach(function (p) { if (cats.indexOf(p.cat) === -1) cats.push(p.cat); });
+    chips.innerHTML = '<button type="button" class="chip is-active" data-cat="">Todo</button>' +
+      cats.map(function (c) {
+        return '<button type="button" class="chip" data-cat="' + esc(c) + '">' + esc(CAT_NAMES[c] || c) + '</button>';
+      }).join("");
+    chips.addEventListener("click", function (e) {
+      var b = e.target.closest(".chip");
+      if (!b) return;
+      state.cat = b.getAttribute("data-cat");
+      chips.querySelectorAll(".chip").forEach(function (x) { x.classList.toggle("is-active", x === b); });
+      state.grupo = "";
+      buildGrupoSelect();
+      $("pedido-grupo").value = "";
+      renderCatalog();
+    });
+
+    var sel = $("pedido-grupo");
+    sel.addEventListener("change", function () { state.grupo = sel.value; renderCatalog(); });
+    buildGrupoSelect();
+
+    var input = $("buscador"), t = null;
+    input.addEventListener("input", function () {
+      clearTimeout(t);
+      t = setTimeout(function () {
+        state.q = input.value.trim();
+        renderCatalog();
+        if (state.q.length >= 3) track("search", { search_term: state.q });
+      }, 160);
+    });
+
+    // ?cat= desde las páginas de categoría
+    var m = location.search.match(/[?&]cat=([\w-]+)/);
+    if (m) {
+      var target = chips.querySelector('[data-cat="' + m[1] + '"]');
+      if (target) target.click();
+    }
+
+    // ?grupo= desde las páginas de precios por línea (slug -> nombre de grupo)
+    var mg = location.search.match(/[?&]grupo=([\w-]+)/);
+    if (mg) {
+      var slug = mg[1];
+      for (var gi = 0; gi < GRUPOS.length; gi++) {
+        if (slugify(GRUPOS[gi].grupo) === slug) {
+          state.grupo = GRUPOS[gi].grupo;
+          sel.value = state.grupo;
+          renderCatalog();
+          break;
+        }
+      }
+    }
+  }
+
+  function buildGrupoSelect() {
+    var sel = $("pedido-grupo");
+    var grupos = [];
+    ITEMS.forEach(function (p) {
+      if (state.cat && p.cat !== state.cat) return;
+      if (grupos.indexOf(p.grupo) === -1) grupos.push(p.grupo);
+    });
+    sel.innerHTML = '<option value="">Todas las líneas</option>' +
+      grupos.map(function (g) { return '<option>' + esc(g) + "</option>"; }).join("");
+  }
+
+  /* ---------------- arranque del catálogo */
+  function initCatalog() {
+    cargarCatalogo()
+      .then(function (data) {
+        ITEMS = data.items;
+        buildCards();
+        var tot = $("pedido-total-productos");
+        if (tot) tot.textContent = String(ITEMS.length);
+        buildFilters();
+        renderCatalog();
+      })
+      .catch(function () {
+        listEl.innerHTML = '<div class="prod-vacio"><p><b>No pudimos cargar el catálogo.</b></p>' +
+          '<p>Recargá la página o <a href="https://wa.me/' + WA_NUMBER + '" target="_blank" rel="noopener">pedinos la lista por WhatsApp</a>.</p></div>';
+      });
+
+    var moreBtn = $("pedido-mas");
+    if (moreBtn) moreBtn.addEventListener("click", renderFlatMore);
+
+    // interacción con las tarjetas (delegado en todo el documento: los
+    // destacados viven fuera de #prod-list)
+    document.addEventListener("click", function (e) {
+      var card = e.target.closest(".prod[data-key]");
+      if (!card) {
+        var gm = e.target.closest("[data-grupo-mas]");
+        if (gm) {
+          var sec = gm.closest(".grupo");
+          var grupo = sec.getAttribute("data-grupo");
+          expanded[grupo] = !expanded[grupo];
+          renderCatalog();
+          if (!expanded[grupo]) sec = document.querySelector('.grupo[data-grupo="' + grupo.replace(/"/g, '\\"') + '"]');
+        }
+        return;
+      }
+      var qtyInput = card.querySelector(".qty__num");
+
+      // cambiar presentación (pill)
+      var pill = e.target.closest(".pill[data-vid]");
+      if (pill) {
+        var vid = pill.getAttribute("data-vid");
+        var item = findItem(vid);
+        if (!item) return;
+        card.setAttribute("data-sel", vid);
+        card.querySelectorAll(".pill").forEach(function (x) { x.classList.toggle("is-active", x === pill); });
+        var priceEl = card.querySelector(".prod__precio");
+        if (priceEl) priceEl.textContent = fmt(item.precio);
+        var codEl = card.querySelector(".prod__cod");
+        if (codEl) codEl.textContent = item.cod;
+        // chips de bulto/presentación de la variante elegida
+        var packChip = card.querySelector("[data-chip-pack]");
+        if (packChip) {
+          packChip.hidden = !item.pack;
+          packChip.textContent = packLabel(item.pack);
+        }
+        var presChip = card.querySelector("[data-chip-pres]");
+        if (presChip) {
+          var dupPill = pill.textContent === (item.pres || "");
+          presChip.hidden = !item.pres || dupPill;
+          presChip.textContent = item.pres || "";
+        }
+        return;
+      }
+
+      if (e.target.closest("[data-mas]") && qtyInput) qtyInput.value = String((parseInt(qtyInput.value, 10) || 1) + 1);
+      else if (e.target.closest("[data-menos]") && qtyInput) qtyInput.value = String(Math.max(1, (parseInt(qtyInput.value, 10) || 1) - 1));
+      else if (e.target.closest("[data-agregar]")) {
+        var prod = findItem(card.getAttribute("data-sel"));
+        if (!prod) return;
+        var q = Math.max(1, parseInt(qtyInput.value, 10) || 1);
+        addToCart(prod, q);
+        qtyInput.value = "1";
+        var btn = e.target.closest("[data-agregar]");
+        btn.classList.add("is-added");
+        var span = btn.querySelector("span");
+        span.textContent = "¡Agregado!";
+        setTimeout(function () { btn.classList.remove("is-added"); span.textContent = "Agregar"; }, 1200);
+      }
+    });
+
+    // barra inferior fija con total en tiempo real
+    var sticky = document.createElement("div");
+    sticky.className = "pedido-sticky";
+    sticky.id = "pedido-sticky";
+    sticky.hidden = true;
+    sticky.innerHTML = '<div class="pedido-sticky__info"><span id="pedido-sticky-n"></span><b id="pedido-sticky-total"></b></div>' +
+      '<button type="button" class="btn btn--wa" id="pedido-sticky-ver"><svg class="line" aria-hidden="true"><use href="#i-cart"></use></svg>Ver pedido</button>';
+    document.body.appendChild(sticky);
+    $("pedido-sticky-ver").addEventListener("click", openCart);
+  }
+
+  if (listEl) initCatalog();
+
+  /* ------------------------------------------------------------------ página de gracias (conversión) */
+  var graciasPedido = $("gracias-pedido");
+  if (graciasPedido) {
+    var order = null;
+    try { order = JSON.parse(localStorage.getItem(ORDER_KEY) || "null"); } catch (_) {}
+    if (order && order.items && order.items.length) {
+      // conversión "purchase" (una sola vez por pedido)
+      var fired = null;
+      try { fired = localStorage.getItem("csw_purchase_fired"); } catch (_) {}
+      if (String(order.ts) !== fired) {
+        track("purchase", {
+          transaction_id: "wa-" + order.ts, currency: "ARS", value: order.total,
+          items: gaItems(order.items)
+        });
+        // conversión de Google Ads (si está configurada y no se gestiona por GTM)
+        if (!USE_GTM && window.gtag && CFG.googleAdsId && CFG.googleAdsConversionLabel) {
+          window.gtag("event", "conversion", {
+            send_to: CFG.googleAdsId + "/" + CFG.googleAdsConversionLabel,
+            value: order.total, currency: "ARS", transaction_id: "wa-" + order.ts
+          });
+        }
+        try { localStorage.setItem("csw_purchase_fired", String(order.ts)); } catch (_) {}
+      }
+
+      // resumen del pedido en pantalla
+      var resumen = $("gracias-resumen");
+      if (resumen) {
+        resumen.hidden = false;
+        resumen.querySelector("tbody").innerHTML = order.items.map(function (i) {
+          var pres = [i.pack, i.pres].filter(Boolean).join(" ");
+          return "<tr><td>" + i.qty + " × " + esc(i.desc) + (pres ? " <small>(" + esc(pres) + ")</small>" : "") + "</td><td>" + fmt((i.precio || 0) * i.qty) + "</td></tr>";
+        }).join("");
+        $("gracias-total").textContent = fmt(order.total);
+      }
+      var waAgain = $("gracias-wa");
+      if (waAgain) waAgain.href = waLink(order.msg || buildMessage());
+
+      var pdfAgain = $("gracias-pdf");
+      if (pdfAgain) {
+        pdfAgain.hidden = false;
+        pdfAgain.addEventListener("click", function () {
+          descargarPresupuesto(pdfAgain, order.items, order.cliente || loadCliente().trim(), "gracias");
+        });
+      }
+    }
+    var vaciar = $("gracias-vaciar");
+    if (vaciar) vaciar.addEventListener("click", function () {
+      emptyCart();
+      vaciar.textContent = "Carrito vaciado ✓";
+      vaciar.disabled = true;
+    });
+  }
+
+  if ($("gracias-contacto")) {
+    track("lead_gracias_page", { method: "whatsapp" });
+  }
+
+  /* ------------------------------------------------------------------ presupuesto PDF */
+  // jsPDF (+ AutoTable) se sirve desde el propio sitio y se carga recién al
+  // tocar el botón: no suma peso a la carga normal de las páginas.
+  var PDF_LIBS = ["/assets/js/vendor/jspdf.umd.min.js?v=4.2.1",
+                  "/assets/js/vendor/jspdf.plugin.autotable.min.js?v=5.0.8"];
+  var scriptPromises = {};
+  function loadScript(src) {
+    if (!scriptPromises[src]) {
+      scriptPromises[src] = new Promise(function (ok, fail) {
+        var s = document.createElement("script");
+        s.src = src; s.async = true;
+        s.onload = ok;
+        s.onerror = function () { delete scriptPromises[src]; fail(new Error("No se pudo cargar " + src)); };
+        document.head.appendChild(s);
+      });
+    }
+    return scriptPromises[src];
+  }
+  function loadPdfLibs() {
+    return loadScript(PDF_LIBS[0]).then(function () { return loadScript(PDF_LIBS[1]); });
+  }
+  var logoPromise = null;
+  function logoDataUrl() {
+    if (!logoPromise) {
+      logoPromise = fetch("/assets/img/logo.png")
+        .then(function (r) { if (!r.ok) throw new Error("logo"); return r.blob(); })
+        .then(function (blob) {
+          return new Promise(function (ok, fail) {
+            var fr = new FileReader();
+            fr.onload = function () { ok(fr.result); };
+            fr.onerror = fail;
+            fr.readAsDataURL(blob);
+          });
+        })
+        .catch(function () { logoPromise = null; return null; });
+    }
+    return logoPromise;
+  }
+
+  // Las fuentes estándar del PDF (Helvetica) cubren Latin-1: se reemplaza lo demás.
+  function pdfTxt(s) {
+    return String(s == null ? "" : s)
+      .replace(/[–—]/g, "-").replace(/[“”]/g, '"')
+      .replace(/[‘’]/g, "'").replace(/…/g, "...").replace(/•/g, "·")
+      .replace(/[^\x00-\xFF]/g, "");
+  }
+  function dos(n) { return (n < 10 ? "0" : "") + n; }
+  function fechaAR(d) { return dos(d.getDate()) + "/" + dos(d.getMonth() + 1) + "/" + d.getFullYear(); }
+  function numeroPresupuesto(d) {
+    return "P" + String(d.getFullYear()).slice(2) + dos(d.getMonth() + 1) + dos(d.getDate()) +
+      "-" + dos(d.getHours()) + dos(d.getMinutes()) + String(Math.floor(Math.random() * 90) + 10);
+  }
+
+  function crearPresupuesto(items, cliente) {
+    return Promise.all([loadPdfLibs(), logoDataUrl()]).then(function (res) {
+      var logo = res[1];
+      var JsPDF = window.jspdf && window.jspdf.jsPDF;
+      var autoTable = window.autoTable;
+      if (!JsPDF || typeof autoTable !== "function") throw new Error("jsPDF no disponible");
+
+      var doc = new JsPDF({ unit: "mm", format: "a4", compress: true });
+      var W = 210, H = 297, M = 14;
+      var RED = [210, 30, 40], DARK = [14, 14, 16], INK = [20, 20, 23], MUTED = [107, 107, 114],
+          SOFT = [246, 246, 247], LINE = [230, 230, 233], WHITE = [255, 255, 255], WA = [37, 211, 102];
+      function fill(c) { doc.setFillColor(c[0], c[1], c[2]); }
+      function color(c) { doc.setTextColor(c[0], c[1], c[2]); }
+      function draw(c) { doc.setDrawColor(c[0], c[1], c[2]); }
+
+      var now = new Date(), num = numeroPresupuesto(now);
+      var total = items.reduce(function (a, i) { return a + (i.precio || 0) * i.qty; }, 0);
+      var bultos = items.reduce(function (a, i) { return a + i.qty; }, 0);
+      var desc = descuentoPara(total);
+      var totalFinal = desc ? total * (1 - desc.pct / 100) : total;
+
+      doc.setProperties({ title: "Presupuesto " + num + " - CASASILVIAWEB", subject: "Presupuesto mayorista",
+                          author: "CASASILVIAWEB", creator: "casasilviaweb.com.ar" });
+
+      /* --- cabecera con la marca */
+      fill(DARK); doc.rect(0, 0, W, 36, "F");
+      fill(RED); doc.rect(0, 36, W, 1.6, "F");
+      if (logo) { try { doc.addImage(logo, "PNG", M, 8.4, 22, 19.2); } catch (_) {} }
+      var bx = logo ? M + 27 : M;
+      doc.setFont("helvetica", "bold"); doc.setFontSize(19); color(WHITE);
+      doc.text("CASASILVIAWEB", bx, 17.5);
+      doc.setFontSize(7.5); doc.setTextColor(255, 92, 100); doc.setCharSpace(0.9);
+      doc.text("MAYORISTA DE FIJACIONES Y ACEROS", bx, 23.4);
+      doc.setCharSpace(0);
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8); doc.setTextColor(200, 200, 205);
+      doc.text(pdfTxt("Tuyutí 1025, Tapiales · WhatsApp " + WA_DISPLAY), bx, 29);
+
+      doc.setFont("helvetica", "bold"); doc.setFontSize(15); color(WHITE);
+      doc.text("PRESUPUESTO", W - M, 15.5, { align: "right" });
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); doc.setTextColor(200, 200, 205);
+      doc.text("N° " + num, W - M, 22, { align: "right" });
+      doc.text("Fecha: " + fechaAR(now), W - M, 27, { align: "right" });
+
+      /* --- cliente + condiciones destacadas */
+      var y = 47;
+      doc.setFont("helvetica", "bold"); doc.setFontSize(7.5); color(MUTED);
+      doc.text("PRESUPUESTO PARA", M, y);
+      doc.setFontSize(11.5); color(INK);
+      doc.text(pdfTxt(cliente || "Cliente mayorista"), M, y + 5.6, { maxWidth: 110 });
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8); color(MUTED);
+      doc.text("Emitido desde www.casasilviaweb.com.ar", W - M, y, { align: "right" });
+      doc.text(bultos + (bultos === 1 ? " bulto" : " bultos") + " · " + items.length +
+               (items.length === 1 ? " producto" : " productos"), W - M, y + 5.6, { align: "right" });
+
+      y += 11;
+      var chips = ["Pedido mínimo " + fmt0(MINIMO), "Abonás al recibir", "Entrega en CABA y GBA"];
+      var gap = 4, cw = (W - 2 * M - gap * 2) / 3;
+      chips.forEach(function (t, i) {
+        var x = M + i * (cw + gap);
+        fill(SOFT); doc.roundedRect(x, y, cw, 9, 1.6, 1.6, "F");
+        fill(RED); doc.rect(x, y, 1.2, 9, "F");
+        doc.setFont("helvetica", "bold"); doc.setFontSize(8.5); color(INK);
+        doc.text(pdfTxt(t), x + cw / 2 + 0.6, y + 5.8, { align: "center" });
+      });
+      y += 15;
+
+      /* --- detalle */
+      autoTable(doc, {
+        startY: y,
+        margin: { left: M, right: M, top: 22, bottom: 24 },
+        head: [["#", "Código", "Producto", "Presentación", "Cant.", "P. unitario", "Subtotal"]],
+        body: items.map(function (i, idx) {
+          return [String(idx + 1), pdfTxt(i.cod), pdfTxt(i.desc),
+                  pdfTxt([packLabel(i.pack), i.pres].filter(Boolean).join(" · ") || "-"),
+                  String(i.qty), fmt(i.precio || 0), fmt((i.precio || 0) * i.qty)];
+        }),
+        theme: "plain",
+        styles: { font: "helvetica", fontSize: 8.4, textColor: INK, cellPadding: { top: 2.3, bottom: 2.3, left: 2, right: 2 },
+                  lineColor: LINE, lineWidth: { bottom: 0.2 }, valign: "middle", overflow: "linebreak" },
+        headStyles: { fillColor: INK, textColor: WHITE, fontStyle: "bold", fontSize: 8 },
+        alternateRowStyles: { fillColor: SOFT },
+        columnStyles: {
+          0: { cellWidth: 8, halign: "center", textColor: MUTED },
+          1: { cellWidth: 20, fontStyle: "bold" },
+          3: { cellWidth: 30 },
+          4: { cellWidth: 13, halign: "right" },
+          5: { cellWidth: 26, halign: "right" },
+          6: { cellWidth: 28, halign: "right", fontStyle: "bold" }
+        },
+        didParseCell: function (data) {
+          if (data.section === "head" && data.column.index >= 4) data.cell.styles.halign = "right";
+        }
+      });
+      y = doc.lastAutoTable.finalY + 7;
+
+      /* --- totales (se pasa de página si no entra el bloque final) */
+      var needed = 30 + (desc ? 7 : 0) + (total < MINIMO ? 6 : 0) + 52;
+      if (y + needed > H - 24) { doc.addPage(); y = 24; }
+
+      var tx = W - M - 84, tw = 84;
+      doc.setFont("helvetica", "normal"); doc.setFontSize(9); color(MUTED);
+      doc.text("Subtotal (precios de lista)", tx, y);
+      color(INK); doc.text(fmt(total), W - M, y, { align: "right" });
+      if (desc) {
+        y += 6.5;
+        color(MUTED); doc.text("Descuento por volumen (" + desc.pct + "%)", tx, y);
+        color(RED); doc.text("- " + fmt(total - totalFinal), W - M, y, { align: "right" });
+      }
+      y += 4;
+      fill(RED); doc.roundedRect(tx - 3, y, tw + 3, 12, 1.6, 1.6, "F");
+      doc.setFont("helvetica", "bold"); doc.setFontSize(9.5); color(WHITE);
+      doc.text("TOTAL ESTIMADO", tx, y + 7.6);
+      doc.setFontSize(13.5); doc.text(fmt(totalFinal), W - M - 3, y + 7.9, { align: "right" });
+      y += 12;
+      if (total < MINIMO) {
+        y += 5;
+        doc.setFont("helvetica", "bold"); doc.setFontSize(8.2); color(RED);
+        doc.text(pdfTxt("Faltan " + fmt0(MINIMO - total) + " para el pedido mínimo mayorista de " + fmt0(MINIMO) + "."),
+                 W - M, y, { align: "right" });
+      }
+
+      /* --- condiciones */
+      y += 10;
+      doc.setFont("helvetica", "bold"); doc.setFontSize(10); color(INK);
+      doc.text("Condiciones", M, y);
+      fill(RED); doc.rect(M, y + 1.6, 12, 0.8, "F");
+      y += 7;
+      var conds = [
+        "Precios de lista en pesos argentinos vigentes a la fecha de emisión, sujetos a confirmación de precio y stock.",
+        DESC.length ? "Descuentos por volumen sobre el total de lista: " + escalaTexto() + "."
+                    : "Descuentos por volumen según el monto del pedido: se confirman al cerrar el pedido por WhatsApp.",
+        "Pago: abonás al recibir el pedido (efectivo o transferencia), también en pedidos grandes.",
+        "Entrega en CABA y Gran Buenos Aires. Los pedidos grandes se despachan directo desde la acería.",
+        "Documento no válido como factura."
+      ];
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8.4); color(MUTED);
+      conds.forEach(function (c) {
+        var lines = doc.splitTextToSize(pdfTxt(c), W - 2 * M - 5);
+        fill(RED); doc.circle(M + 1, y - 1.1, 0.7, "F");
+        doc.text(lines, M + 4, y);
+        y += lines.length * 3.45 + 2.2;
+      });
+
+      /* --- llamado a la acción: confirmar por WhatsApp */
+      y += 3;
+      fill(DARK); doc.roundedRect(M, y, W - 2 * M, 14, 2, 2, "F");
+      fill(WA); doc.circle(M + 7, y + 7, 3.2, "F");
+      doc.setFont("helvetica", "bold"); doc.setFontSize(10.5); color(WHITE);
+      doc.text("Confirmá este presupuesto por WhatsApp", M + 13, y + 6.2);
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); doc.setTextColor(200, 200, 205);
+      doc.text(pdfTxt(WA_DISPLAY + " · Mencioná el N° " + num), M + 13, y + 10.8);
+      doc.setFont("helvetica", "bold"); doc.setFontSize(9); doc.setTextColor(WA[0], WA[1], WA[2]);
+      doc.text("Escribinos  >", W - M - 5, y + 8.4, { align: "right" });
+      doc.link(M, y, W - 2 * M, 14, { url: waLink("Hola CASASILVIAWEB! Quiero confirmar el presupuesto N° " + num +
+                                                   " por " + fmt(totalFinal) + ".") });
+
+      /* --- pie en todas las páginas */
+      var pages = doc.getNumberOfPages();
+      for (var p = 1; p <= pages; p++) {
+        doc.setPage(p);
+        if (p > 1) {
+          doc.setFont("helvetica", "bold"); doc.setFontSize(8); color(MUTED);
+          doc.text("CASASILVIAWEB · Presupuesto N° " + num + " (continuación)", M, 13);
+          draw(LINE); doc.setLineWidth(0.3); doc.line(M, 15.5, W - M, 15.5);
+        }
+        draw(LINE); doc.setLineWidth(0.3); doc.line(M, H - 16, W - M, H - 16);
+        doc.setFont("helvetica", "normal"); doc.setFontSize(7.5); color(MUTED);
+        doc.text(pdfTxt("CASASILVIAWEB · Tuyutí 1025, Tapiales (B1770), Buenos Aires · WhatsApp " + WA_DISPLAY +
+                        " · www.casasilviaweb.com.ar"), M, H - 11);
+        doc.text("Página " + p + " de " + pages, W - M, H - 11, { align: "right" });
+      }
+
+      return { doc: doc, num: num, total: totalFinal };
+    });
+  }
+
+  function descargarPresupuesto(btn, items, cliente, origen) {
+    if (!items || !items.length || (btn && btn.disabled)) return;
+    var label = btn && btn.querySelector("span");
+    var original = label ? label.textContent : "";
+    if (btn) { btn.disabled = true; btn.classList.add("is-loading"); }
+    if (label) label.textContent = "Generando PDF…";
+    crearPresupuesto(items, cliente).then(function (r) {
+      r.doc.save("Presupuesto-CASASILVIAWEB-" + r.num + ".pdf");
+      track("generate_quote_pdf", { currency: "ARS", value: r.total, quote_id: r.num, origen: origen, items: gaItems(items) });
+      if (label) label.textContent = "¡Presupuesto descargado!";
+    }).catch(function () {
+      if (label) label.textContent = "No se pudo generar. Probá de nuevo";
+    }).then(function () {
+      setTimeout(function () {
+        if (btn) { btn.disabled = false; btn.classList.remove("is-loading"); }
+        if (label) label.textContent = original;
+      }, 2200);
+    });
+  }
+
+  /* ------------------------------------------------------------------ arranque */
+  renderCart();
+  if (cart.length) cargarCatalogo().then(function (d) { syncCart(d.items); }).catch(function () {});
+})();
